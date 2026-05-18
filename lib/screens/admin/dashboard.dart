@@ -12,6 +12,8 @@ import 'account_list_tab.dart';
 import 'account_form_tab.dart';
 import 'monitor_tab.dart';
 import 'control_tab.dart';
+import 'single_pack_monitor_tab.dart';
+import 'charge_discharge_tab.dart';
 
 class AdminDashboard extends StatefulWidget {
   final String userRole;
@@ -47,7 +49,33 @@ class _AdminDashboardState extends State<AdminDashboard> {
       ),
   };
 
+  // Dữ liệu riêng cho tab giám sát 1 khối
+  List<Map<String, dynamic>> singlePackCellsData = List.generate(
+    16,
+    (index) => {
+      'cell_id': index + 1,
+      'time': '--:--:--',
+      'voltage': null,
+      'current': null,
+      'temperature': null,
+      'noi_tro': null,
+      'dien_tro_tx': null,
+      'bypass': null,
+      'cb_chu_dong': null,
+      'cb_thu_dong': null,
+      'cb_tinh': null,
+      'cb_dien_ap': null,
+    },
+  );
+
   bool isRelayOn = false;
+
+  // Trạng thái dành riêng cho tab Sạc/Xả
+  bool isMcuConnected = false;
+  String? mcuId;
+  bool isSystemRunning = false;
+  String? currentRunningAction;
+
   List<ConsoleLog> consoleLogs = []; // Lấy Class từ control_tab.dart
 
   // Trạng thái Quản lý Account
@@ -132,6 +160,71 @@ class _AdminDashboardState extends State<AdminDashboard> {
       _addLog("❌ ERROR: Mất kết nối Socket!", Colors.redAccent);
   }
 
+  void _sendMcuCommand(Map<String, dynamic> payload) {
+    if (!isConnected) {
+      _addLog(
+        '❌ Không gửi được: Mobile mất kết nối Socket.IO với Server.',
+        Colors.redAccent,
+      );
+      return;
+    }
+
+    if (!isMcuConnected) {
+      _addLog(
+        '❌ Không gửi được: Server chưa kết nối với MCU.',
+        Colors.redAccent,
+      );
+      return;
+    }
+
+    socket.emit('manual-mcu-command', payload);
+    _addLog('📤 Đã gửi lệnh Sạc/Xả xuống MCU: $payload', Colors.greenAccent);
+  }
+
+  void _startChargeManual() {
+    if (isSystemRunning && currentRunningAction == 'CHARGE') {
+      _addLog('⚠️ Đang SẠC rồi, bỏ qua lệnh trùng.', Colors.orangeAccent);
+      return;
+    }
+
+    _sendMcuCommand({'action': 'CHARGE'});
+    _addLog('⏳ Chờ MCU xác nhận status: CHARGING...', Colors.amber);
+  }
+
+  void _startDischargeManual() {
+    if (isSystemRunning && currentRunningAction == 'DISCHARGE') {
+      _addLog('⚠️ Đang XẢ rồi, bỏ qua lệnh trùng.', Colors.orangeAccent);
+      return;
+    }
+
+    _sendMcuCommand({'action': 'DISCHARGE'});
+    _addLog('⏳ Chờ MCU xác nhận status: DISCHARGING...', Colors.amber);
+  }
+
+  void _startAutoCharge(int minutes) {
+    if (isSystemRunning && currentRunningAction == 'CHARGE') {
+      _addLog('⚠️ Đang SẠC rồi, bỏ qua lệnh trùng.', Colors.orangeAccent);
+      return;
+    }
+
+    _sendMcuCommand({'action': 'CHARGE', 'minutes': minutes.toString()});
+
+    _addLog(
+      '⏳ Đã gửi SẠC TỰ ĐỘNG $minutes phút, chờ MCU xác nhận CHARGING...',
+      Colors.amber,
+    );
+  }
+
+  void _stopChargeDischarge() {
+    if (!isSystemRunning) {
+      _addLog('⚠️ Hệ thống đang DỪNG, bỏ qua STOP.', Colors.orangeAccent);
+      return;
+    }
+
+    _sendMcuCommand({'action': 'STOP'});
+    _addLog('⏳ Đã gửi STOP, chờ MCU xác nhận STOP/IDLE/DONE...', Colors.amber);
+  }
+
   void _initSocket() {
     socket = IO.io(SOCKET_URL, <String, dynamic>{
       'transports': ['websocket'],
@@ -139,13 +232,104 @@ class _AdminDashboardState extends State<AdminDashboard> {
     });
     socket.onConnect((_) => setState(() => isConnected = true));
     socket.onDisconnect((_) => setState(() => isConnected = false));
+
+    socket.on('mcu-connection-status', (data) {
+      if (!mounted) return;
+
+      final bool connected = data is Map && data['connected'] == true;
+      final String? id = data is Map ? data['mcu_id']?.toString() : null;
+
+      setState(() {
+        isMcuConnected = connected;
+        mcuId = id;
+
+        if (!connected) {
+          isSystemRunning = false;
+          currentRunningAction = null;
+        }
+      });
+
+      if (connected) {
+        _addLog('🔌 MCU đã kết nối: ${id ?? 'unknown'}', Colors.greenAccent);
+      } else {
+        _addLog('🔴 MCU đã ngắt kết nối.', Colors.redAccent);
+      }
+    });
+
+    socket.on('mcu-ack-received', (data) {
+      if (!mounted) return;
+
+      final String status = data is Map
+          ? '${data['status'] ?? ''}'.toUpperCase()
+          : data.toString().toUpperCase();
+
+      setState(() {
+        if (status == 'CHARGING') {
+          isSystemRunning = true;
+          currentRunningAction = 'CHARGE';
+
+          consoleLogs.add(
+            ConsoleLog(
+              _getCurrentTime(),
+              '✅ MCU xác nhận: ĐANG SẠC',
+              Colors.greenAccent,
+            ),
+          );
+        } else if (status == 'DISCHARGING') {
+          isSystemRunning = true;
+          currentRunningAction = 'DISCHARGE';
+
+          consoleLogs.add(
+            ConsoleLog(
+              _getCurrentTime(),
+              '✅ MCU xác nhận: ĐANG XẢ',
+              Colors.orangeAccent,
+            ),
+          );
+        }
+
+        if (consoleLogs.length > 50) {
+          consoleLogs.removeAt(0);
+        }
+      });
+    });
+
+    socket.on('mcu-status-idle', (_) {
+      if (!mounted) return;
+
+      setState(() {
+        isSystemRunning = false;
+        currentRunningAction = null;
+
+        consoleLogs.add(
+          ConsoleLog(
+            _getCurrentTime(),
+            '🛑 MCU báo đã DỪNG / IDLE / DONE',
+            Colors.redAccent,
+          ),
+        );
+
+        if (consoleLogs.length > 50) {
+          consoleLogs.removeAt(0);
+        }
+      });
+    });
+
+    socket.on('mcu-physical-button', (data) {
+      if (!mounted) return;
+
+      _addLog('🔘 Tín hiệu vật lý từ MCU: $data', Colors.cyanAccent);
+    });
+
     socket.on('server-time', (time) {
       if (mounted) setState(() => serverTime = time);
     });
+
     socket.on(
       "system-log",
       (msg) => _addLog("📢 HỆ THỐNG: $msg", Colors.amber),
     );
+
     socket.on(
       "hardware-ack",
       (msg) => _addLog("✅ MẠCH PHẢN HỒI: $msg", Colors.blueAccent),
@@ -154,33 +338,60 @@ class _AdminDashboardState extends State<AdminDashboard> {
     socket.on('hardware-update', (payload) {
       if (!mounted) return;
 
-      List<dynamic>? danhSachCell;
-      int packId = 1; // Mặc định Khối 1
+      debugPrint('BMOS hardware-update: $payload');
 
-      // 1. Dịch chuẩn logic: payload.cells || payload
+      List<dynamic>? danhSachCell;
+      int packId = 1; // Trước mắt test 1 khối thì mặc định là Khối 1
+
       if (payload is Map<String, dynamic>) {
         danhSachCell = payload['cells'];
-        if (payload.containsKey('pack_id')) packId = payload['pack_id'];
+
+        if (payload.containsKey('pack_id')) {
+          final dynamic rawPackId = payload['pack_id'];
+          packId = int.tryParse(rawPackId.toString()) ?? 1;
+        }
       } else if (payload is List) {
         danhSachCell = payload;
       }
 
-      // 2. Dịch chuẩn logic: if (!Array.isArray(danhSachCell)) return;
       if (danhSachCell == null) return;
 
-      // 3. Dịch vòng lặp forEach điền data
       setState(() {
         for (var cellData in danhSachCell!) {
           if (cellData is Map<String, dynamic>) {
-            int cellId = cellData['cell_id'] ?? 0;
-            // Dịch chuẩn: if (!cellId || cellId < 1 || cellId > 16) return;
+            final int cellId =
+                int.tryParse(
+                  '${cellData['cell_id'] ?? cellData['cellId'] ?? cellData['id'] ?? 0}',
+                ) ??
+                0;
+
             if (cellId >= 1 && cellId <= 16) {
+              final Map<String, dynamic> newCellData = {
+                'cell_id': cellId,
+                'time': _getCurrentTime(),
+                'voltage': cellData['voltage'],
+                'current': cellData['current'],
+                'temperature': cellData['temperature'],
+                'noi_tro': cellData['noi_tro'],
+                'dien_tro_tx': cellData['dien_tro_tx'],
+                'bypass': cellData['bypass'],
+                'cb_chu_dong': cellData['cb_chu_dong'],
+                'cb_thu_dong': cellData['cb_thu_dong'],
+                'cb_tinh': cellData['cb_tinh'],
+                'cb_dien_ap': cellData['cb_dien_ap'],
+              };
+
+              // Cập nhật tab 1 khối
+              singlePackCellsData[cellId - 1] = {
+                ...singlePackCellsData[cellId - 1],
+                ...newCellData,
+              };
+
+              // Đồng thời đổ vào Khối 1 hoặc packId tương ứng cho tab 7 khối
               if (packsData.containsKey(packId)) {
-                // Đập dữ liệu vào đúng dòng của cell đó, tự động thêm giờ
                 packsData[packId]![cellId - 1] = {
-                  ...packsData[packId]![cellId - 1], // Giữ data cũ
-                  ...cellData, // Ghi đè data mới
-                  'time': _getCurrentTime(), // Cập nhật giờ
+                  ...packsData[packId]![cellId - 1],
+                  ...newCellData,
                 };
               }
             }
@@ -334,7 +545,27 @@ class _AdminDashboardState extends State<AdminDashboard> {
         onSave: _handleSaveUser,
         onCancel: _resetForm,
       ),
+
       MonitorTab(isConnected: isConnected, packsData: packsData),
+
+      SinglePackMonitorTab(
+        isConnected: isConnected,
+        cellsData: singlePackCellsData,
+      ),
+
+      ChargeDischargeTab(
+        isSocketConnected: isConnected,
+        isMcuConnected: isMcuConnected,
+        isSystemRunning: isSystemRunning,
+        currentRunningAction: currentRunningAction,
+        mcuId: mcuId,
+        consoleLogs: consoleLogs,
+        onChargeManual: _startChargeManual,
+        onDischargeManual: _startDischargeManual,
+        onStop: _stopChargeDischarge,
+        onChargeAuto: _startAutoCharge,
+      ),
+
       ControlTab(
         isRelayOn: isRelayOn,
         consoleLogs: consoleLogs,
@@ -444,7 +675,17 @@ class _AdminDashboardState extends State<AdminDashboard> {
           BottomNavigationBarItem(
             icon: Icon(Icons.speed_outlined),
             activeIcon: Icon(Icons.speed),
-            label: 'Giám sát',
+            label: 'Giám sát (7 khối)',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.battery_charging_full_outlined),
+            activeIcon: Icon(Icons.battery_charging_full),
+            label: 'Giám sát (1 khối)',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.terminal_outlined),
+            activeIcon: Icon(Icons.terminal),
+            label: 'Điều khiển',
           ),
           BottomNavigationBarItem(
             icon: Icon(Icons.terminal_outlined),
